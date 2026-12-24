@@ -32,6 +32,7 @@ Everything comes from official Microsoft sources. Temporary downloads are delete
 
 - Requires Windows 10 1809 (build 17763) or newer. Works on x64 and ARM64.
 - Afterwards, open a **new** terminal window so `winget` and `pwsh` are on PATH.
+- **Over SSH** it works too, as long as the same user is also signed in on the PC's screen. Windows won't install Store apps from an SSH logon, so the script re-runs itself inside that desktop session (a one-shot scheduled task, removed afterwards) and streams the output back to your SSH window.
 - Store, winget and Terminal are installed for the account that runs the script. If you elevate with a *different* admin account, they go to that account instead. Run it while signed in as the user who should have them.
 - Want to read it first? [install.ps1](install.ps1). Or download and run it locally:
   ```powershell
