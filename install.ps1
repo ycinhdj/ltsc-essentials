@@ -25,6 +25,70 @@
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
 
+    # ------------------------------------------------------- remote (SSH) run
+    # Windows refuses to install app packages (Store, winget) from an SSH logon
+    # (0x80070005, access denied), and UAC can't be answered over SSH. So when
+    # run over SSH, re-run this script inside the same user's signed-in desktop
+    # session through a one-shot scheduled task, and stream its output back.
+    if ($env:SSH_CONNECTION -or $env:SSH_CLIENT) {
+        Write-Host 'SSH session detected: re-running inside your signed-in desktop session...' -ForegroundColor Cyan
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name   # $env:USERDOMAIN is wrong over SSH
+        $signedIn = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | ForEach-Object {
+            $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner
+            "$($o.Domain)\$($o.User)"
+        }
+        if ($signedIn -notcontains $me) {
+            throw "Over SSH, $me must also be signed in on the PC's screen (Windows only installs apps in a desktop session). Sign in there, then re-run."
+        }
+
+        $work   = Join-Path $env:TEMP ('ltsc-essentials-remote-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
+        $self   = Join-Path $work 'install.ps1'
+        $runner = Join-Path $work 'run.ps1'
+        $log    = Join-Path $work 'log.txt'
+        $done   = Join-Path $work 'done'
+        if ($PSCommandPath) { Copy-Item $PSCommandPath $self }
+        else { Invoke-WebRequest -UseBasicParsing $ScriptUrl -OutFile $self }
+        Set-Content -Path $runner -Encoding UTF8 -Value (
+            "try { & '$self' *>&1 | Out-File -FilePath '$log' -Append -Encoding utf8 -Width 300 } " +
+            "finally { Set-Content -Path '$done' -Value done }")
+
+        $task  = 'ltsc-essentials-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+        $level = if ($isAdmin) { 'Highest' } else { 'Limited' }   # non-admin: UAC shows on the PC's screen
+        $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument (
+            "-NoProfile -ExecutionPolicy Bypass -WindowStyle Minimized -File `"$runner`"")
+        $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel $level
+        $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                        -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+        try {
+            Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+            Start-ScheduledTask -TaskName $task
+            $started = Get-Date
+            $shown   = 0
+            while ($true) {
+                $finished = Test-Path $done
+                if (Test-Path $log) {
+                    $lines = @(Get-Content -Path $log -Encoding UTF8)
+                    if ($lines.Count -gt $shown) {
+                        $lines[$shown..($lines.Count - 1)] | ForEach-Object { Write-Host $_ }
+                        $shown = $lines.Count
+                    }
+                }
+                if ($finished) { break }
+                if (((Get-Date) - $started).TotalSeconds -gt 60 -and
+                    (Get-ScheduledTask -TaskName $task).State -ne 'Running') {
+                    throw 'The desktop-session task stopped without finishing. Run the script on the PC itself instead.'
+                }
+                Start-Sleep -Seconds 2
+            }
+        }
+        finally {
+            Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+        }
+        return
+    }
+
     if (-not $isAdmin) {
         Write-Host 'Requesting administrator rights (needed for PowerShell 7)...' -ForegroundColor Cyan
         if ($PSCommandPath) { $cmd = "& '$PSCommandPath'" } else { $cmd = "irm '$ScriptUrl' | iex" }
